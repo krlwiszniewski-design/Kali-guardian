@@ -1,0 +1,42 @@
+{
+  "state_dir": "/var/lib/kali-guardian",
+  "log_dir": "/var/log/kali-guardian",
+  "lock_file": "/run/kali-guardian.lock",
+  "cooldown_hours": 6,
+  "disk_warning_percent": 85,
+  "disk_critical_percent": 92,
+  "inode_warning_percent": 90,
+  "inode_critical_percent": 95,
+  "disk_paths": [
+    "/",
+    "/boot"
+  ],
+  "kernel_globs": [
+    "/boot/vmlinuz-*",
+    "/boot/initrd.img-*"
+  ],
+  "check_dpkg_audit": true,
+  "check_failed_units": true,
+  "journal": {
+    "enabled": true,
+    "since_hours": 24,
+    "priority": 3,
+    "max_entries": 10,
+    "max_message_chars": 300,
+    "ignore_regex": [
+      "^gkr-pam:",
+      "^PAM \\(.*\\) /usr/lib/pam\\.d is not supported on this system",
+      "^Unable to acquire registry:",
+      "^pam_wtmpdb\\(.*\\): Updating (login|logout) time failed"
+    ]
+  },
+  "deep_check": {
+    "enabled": true,
+    "interval_hours": 24,
+    "timeout_seconds": 90,
+    "max_entries": 10,
+    "ignore_regex": [
+      "^missing\\s+c\\s+/etc/cron\\.d/sysstat$"
+    ]
+  }
+}

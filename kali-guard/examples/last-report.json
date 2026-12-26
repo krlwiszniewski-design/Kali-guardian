@@ -1,0 +1,67 @@
+{
+  "checks": {
+    "deep": {
+      "due": false,
+      "enabled": true,
+      "last_attempt": "2026-12-26T12:36:35+01:00",
+      "last_success": "2026-12-26T12:36:35+01:00",
+      "ran": false
+    },
+    "disks": {
+      "/": {
+        "inode_used_percent": 3.9,
+        "used_percent": 19.4
+      },
+      "/boot": {
+        "inode_used_percent": 0.6,
+        "used_percent": 26.2
+      }
+    },
+    "journal": {
+      "checked": true,
+      "filtered": 3,
+      "ignored": 19,
+      "raw": 22,
+      "unique": 2
+    }
+  },
+  "counts": {
+    "critical": 0,
+    "warning": 2
+  },
+  "duration_seconds": 0.247,
+  "findings": [
+    {
+      "details": [
+        "[2x] '/usr/lib/systemd/system-generators/systemd-sslh-generator' terminated by signal ABRT.",
+        "[1x] '/usr/lib/systemd/system-generators/systemd-sslh-generator' terminated by signal SEGV."
+      ],
+      "key": "journal:errors",
+      "severity": "warning",
+      "title": "Błędy w dzienniku systemd (priorytet <= 3, ostatnie 24 h): 3 wystąpień / 2 unikalnych"
+    },
+    {
+      "details": [
+        "missing     /etc/plymouth/plymouthd.conf.original",
+        "??5?????? c /etc/strongswan.d/charon/openssl.conf",
+        "missing     /etc/xdg/kcm-about-distrorc.original",
+        "missing     /usr/lib/modules/7.2.15+kali-amd64/vmlinuz",
+        "missing     /etc/chromium/master_preferences.original",
+        "missing     /etc/xdg/xfce4/xfconf/xfce-perchannel-xml/xfce4-keyboard-shortcuts.xml.original",
+        "missing     /usr/lib/modules/7.2.15+kali-amd64/config",
+        "??5?????? c /etc/cryptsetup-initramfs/conf-hook"
+      ],
+      "key": "dpkg:verify",
+      "severity": "warning",
+      "title": "dpkg --verify wykrył niezgodności plików pakietów: 8"
+    }
+  ],
+  "last_report": "/var/lib/kali-guardian/last-report.json",
+  "log_file": "/var/log/kali-guardian/guardian.log",
+  "new_alerts": [],
+  "resolved": [],
+  "status": "warning",
+  "timestamp": "2026-12-26T12:36:47+01:00",
+  "timestamp_ts": 1798285007.5075219,
+  "version": "1.0.0"
+}

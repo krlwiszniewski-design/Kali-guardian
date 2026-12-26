@@ -1,0 +1,36 @@
+{
+  "alerts": {
+    "dpkg:verify": {
+      "count": 3,
+      "first_seen": "2026-12-26T12:36:35+01:00",
+      "first_seen_ts": 1798284995.158984,
+      "last_notified_iso": "2026-12-26T12:36:35+01:00",
+      "last_notified_severity": "warning",
+      "last_notified_ts": 1798284995.158984,
+      "last_seen": "2026-12-26T12:36:47+01:00",
+      "message": "dpkg --verify wykrył niezgodności plików pakietów: 8",
+      "severity": "warning"
+    },
+    "journal:errors": {
+      "count": 6,
+      "first_seen": "2026-12-26T12:32:55+01:00",
+      "first_seen_ts": 1798284775.8788881,
+      "last_notified_iso": "2026-12-26T12:32:55+01:00",
+      "last_notified_severity": "warning",
+      "last_notified_ts": 1798284775.8788881,
+      "last_seen": "2026-12-26T12:36:47+01:00",
+      "message": "Błędy w dzienniku systemd (priorytet <= 3, ostatnie 24 h): 3 wystąpień / 2 unikalnych",
+      "severity": "warning"
+    }
+  },
+  "checks": {
+    "deep": {
+      "last_attempt_iso": "2026-12-26T12:36:35+01:00",
+      "last_attempt_ts": 1798284921.0908935,
+      "last_success_iso": "2026-12-26T12:36:35+01:00",
+      "last_success_ts": 1798284921.0908935
+    }
+  },
+  "last_check": "2026-12-26T12:36:47+01:00",
+  "last_check_ts": 1798285007.5074637
+}

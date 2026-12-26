@@ -1,0 +1,22 @@
+2026-12-26 12:32:55,878 WARNING ALERT [warning] journal:errors: Błędy w dzienniku systemd (priorytet <= 3, ostatnie 24 h): 3 wystąpień / 2 unikalnych
+2026-12-26 12:32:55,879 WARNING   [2x] '/usr/lib/systemd/system-generators/systemd-sslh-generator' terminated by signal ABRT.
+2026-12-26 12:32:55,879 WARNING   [1x] '/usr/lib/systemd/system-generators/systemd-sslh-generator' terminated by signal SEGV.
+2026-12-26 12:32:55,879 WARNING ALERT [warning] dpkg:verify: dpkg --verify wykrył niezgodności plików pakietów: 9
+2026-12-26 12:32:55,879 WARNING   missing     /etc/plymouth/plymouthd.conf.original
+2026-12-26 12:32:55,879 WARNING   ??5?????? c /etc/strongswan.d/charon/openssl.conf
+2026-12-26 12:32:55,879 WARNING   missing     /etc/xdg/kcm-about-distrorc.original
+2026-12-26 12:32:55,879 WARNING   missing     /usr/lib/modules/7.2.15+kali-amd64/vmlinuz
+2026-12-26 12:32:55,879 WARNING   missing     /etc/chromium/master_preferences.original
+2026-12-26 12:32:55,890 INFO Sprawdzenie zakończone: status=warning znaleziska=2 (krytyczne=0, ostrzeżenia=2), nowe=2, rozwiązane=0, czas=69.13s
+2026-12-26 12:33:25,493 INFO ROZWIĄZANO dpkg:verify: dpkg --verify wykrył niezgodności plików pakietów: 9
+2026-12-26 12:33:25,503 INFO Sprawdzenie zakończone: status=warning znaleziska=1 (krytyczne=0, ostrzeżenia=1), nowe=0, rozwiązane=1, czas=0.33s
+2026-12-26 12:34:50,429 INFO Sprawdzenie zakończone: status=warning znaleziska=1 (krytyczne=0, ostrzeżenia=1), nowe=0, rozwiązane=0, czas=0.25s
+2026-12-26 12:36:35,159 WARNING ALERT [warning] dpkg:verify: dpkg --verify wykrył niezgodności plików pakietów: 8
+2026-12-26 12:36:35,159 WARNING   missing     /etc/plymouth/plymouthd.conf.original
+2026-12-26 12:36:35,162 WARNING   ??5?????? c /etc/strongswan.d/charon/openssl.conf
+2026-12-26 12:36:35,162 WARNING   missing     /etc/xdg/kcm-about-distrorc.original
+2026-12-26 12:36:35,162 WARNING   missing     /usr/lib/modules/7.2.15+kali-amd64/vmlinuz
+2026-12-26 12:36:35,162 WARNING   missing     /etc/chromium/master_preferences.original
+2026-12-26 12:36:35,168 INFO Sprawdzenie zakończone: status=warning znaleziska=2 (krytyczne=0, ostrzeżenia=2), nowe=1, rozwiązane=0, czas=74.32s
+2026-12-26 12:36:46,445 INFO Sprawdzenie zakończone: status=warning znaleziska=2 (krytyczne=0, ostrzeżenia=2), nowe=0, rozwiązane=0, czas=0.26s
+2026-12-26 12:36:47,517 INFO Sprawdzenie zakończone: status=warning znaleziska=2 (krytyczne=0, ostrzeżenia=2), nowe=0, rozwiązane=0, czas=0.25s

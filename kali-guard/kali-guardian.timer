@@ -1,0 +1,12 @@
+[Unit]
+Description=Uruchamiaj Kali Guardian co 15 minut
+
+[Timer]
+OnCalendar=*:0/15
+Persistent=true
+RandomizedDelaySec=30
+AccuracySec=1min
+Unit=kali-guardian.service
+
+[Install]
+WantedBy=timers.target

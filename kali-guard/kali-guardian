@@ -1,0 +1,653 @@
+#!/usr/bin/env python3
+"""Kali Guardian - lekki monitor integralnosci systemu w tle.
+
+Sprawdza m.in.:
+- obecnosc krytycznych plikow/katalogow systemowych i obrazow jadra/initrd,
+- uprawnienia plikow wrazliwych (/etc/shadow, /etc/gshadow),
+- zajetosc miejsca i inode'ow na wybranych systemach plikow,
+- spojnosc bazy pakietow (dpkg --audit),
+- nieudane jednostki systemd,
+- bledy w dzienniku systemd (priorytet <= 3) z filtrem szumu,
+- okresowo dpkg --verify (glebokie sprawdzenie sum kontrolnych).
+
+Powiadomienia sa deduplikowane i wyciszane (cooldown) w state.json.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import fcntl
+import glob
+import json
+import logging
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from collections import Counter
+from datetime import datetime
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+
+DEFAULT_CONFIG_PATH = "/etc/kali-guardian/config.json"
+VERSION = "1.0.0"
+
+DEFAULT_CONFIG = {
+    "state_dir": "/var/lib/kali-guardian",
+    "log_dir": "/var/log/kali-guardian",
+    "lock_file": "/run/kali-guardian.lock",
+    "cooldown_hours": 6,
+    "disk_warning_percent": 85,
+    "disk_critical_percent": 92,
+    "inode_warning_percent": 90,
+    "inode_critical_percent": 95,
+    "disk_paths": ["/", "/boot"],
+    "critical_paths": [
+        "/bin", "/sbin", "/lib", "/usr", "/usr/bin", "/usr/sbin", "/usr/lib",
+        "/boot", "/etc", "/etc/passwd", "/etc/group", "/etc/shadow",
+        "/etc/gshadow", "/etc/fstab", "/etc/hosts", "/etc/os-release",
+        "/etc/apt", "/etc/systemd/system", "/lib/systemd/systemd",
+        "/usr/bin/bash", "/usr/bin/systemctl", "/var/lib/dpkg", "/var/log",
+    ],
+    "sensitive_files": ["/etc/shadow", "/etc/gshadow"],
+    "kernel_globs": ["/boot/vmlinuz-*", "/boot/initrd.img-*"],
+    "check_dpkg_audit": True,
+    "check_failed_units": True,
+    "journal": {
+        "enabled": True,
+        "since_hours": 24,
+        "priority": 3,
+        "max_entries": 10,
+        "max_message_chars": 300,
+        "ignore_regex": [
+            r"^gkr-pam:",
+            r"^PAM \(.*\) /usr/lib/pam\.d is not supported on this system",
+            r"^Unable to acquire registry:",
+            r"^pam_wtmpdb\(.*\): Updating (login|logout) time failed",
+        ],
+    },
+    "deep_check": {
+        "enabled": True,
+        "interval_hours": 24,
+        "timeout_seconds": 90,
+        "max_entries": 10,
+        "ignore_regex": [],
+    },
+}
+
+
+def now_iso() -> str:
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def deep_merge(base: dict, override: dict) -> dict:
+    out = dict(base)
+    for key, val in override.items():
+        if isinstance(val, dict) and isinstance(base.get(key), dict):
+            out[key] = deep_merge(base[key], val)
+        else:
+            out[key] = val
+    return out
+
+
+def load_config(path: str) -> dict:
+    with open(path, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    if not isinstance(data, dict):
+        raise ValueError("konfiguracja musi byc obiektem JSON")
+    return deep_merge(DEFAULT_CONFIG, data)
+
+
+def atomic_write_json(path: Path, data: object) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=2, sort_keys=True)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+def setup_logging(log_dir: str) -> logging.Logger:
+    Path(log_dir).mkdir(parents=True, exist_ok=True)
+    logger = logging.getLogger("kali-guardian")
+    logger.setLevel(logging.INFO)
+    logger.handlers.clear()
+    handler = RotatingFileHandler(
+        os.path.join(log_dir, "guardian.log"),
+        maxBytes=1_000_000,
+        backupCount=2,
+        encoding="utf-8",
+    )
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    logger.addHandler(handler)
+    logger.propagate = False
+    return logger
+
+
+def run_cmd(args: list[str], timeout: int = 20, env_patch: dict | None = None) -> tuple[int, str, str]:
+    env = os.environ.copy()
+    if env_patch:
+        env.update(env_patch)
+    try:
+        proc = subprocess.run(
+            args,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=env,
+            check=False,
+        )
+        return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
+    except subprocess.TimeoutExpired:
+        return 124, "", f"timeout po {timeout}s"
+    except FileNotFoundError:
+        return 127, "", f"nie znaleziono polecenia: {args[0]}"
+    except OSError as exc:
+        return 126, "", str(exc)
+
+
+def add_finding(findings: list[dict], key: str, severity: str, title: str, details: list[str] | None = None) -> None:
+    findings.append({"key": key, "severity": severity, "title": title, "details": details or []})
+
+
+def check_paths(cfg: dict, findings: list[dict]) -> None:
+    for path in cfg.get("critical_paths", []):
+        if not os.path.exists(path):
+            add_finding(findings, f"missing:{path}", "critical", f"Brak krytycznej ścieżki systemowej: {path}")
+
+    for pattern in cfg.get("kernel_globs", []):
+        if not glob.glob(pattern):
+            add_finding(findings, f"kernel:{pattern}", "critical", f"Brak plików pasujących do wzorca: {pattern} (jądro/initrd)")
+
+    for path in cfg.get("sensitive_files", []):
+        try:
+            st = os.stat(path)
+        except FileNotFoundError:
+            add_finding(findings, f"missing:{path}", "critical", f"Brak pliku systemowego: {path}")
+            continue
+        except OSError as exc:
+            add_finding(findings, f"perm:{path}", "warning", f"Nie można sprawdzić uprawnień {path}: {exc}")
+            continue
+        mode = stat.S_IMODE(st.st_mode)
+        if mode & 0o007:
+            add_finding(
+                findings,
+                f"perm:{path}",
+                "critical",
+                f"Nadmierne uprawnienia {path}: {oct(mode)} (plik zawiera dane wrażliwe)",
+            )
+
+
+def check_disks(cfg: dict, findings: list[dict]) -> dict:
+    meta = {}
+    warn_pct = float(cfg.get("disk_warning_percent", 85))
+    crit_pct = float(cfg.get("disk_critical_percent", 92))
+    inode_warn = float(cfg.get("inode_warning_percent", 90))
+    inode_crit = float(cfg.get("inode_critical_percent", 95))
+    for path in cfg.get("disk_paths", ["/"]):
+        if not os.path.exists(path):
+            continue
+        try:
+            usage = shutil.disk_usage(path)
+            vfs = os.statvfs(path)
+        except OSError as exc:
+            add_finding(findings, f"disk:{path}", "warning", f"Nie można odczytać zajętości {path}: {exc}")
+            continue
+        if usage.total > 0:
+            pct = usage.used / usage.total * 100
+            meta[path] = {"used_percent": round(pct, 1)}
+            severity = None
+            if pct >= crit_pct:
+                severity = "critical"
+            elif pct >= warn_pct:
+                severity = "warning"
+            if severity:
+                add_finding(
+                    findings,
+                    f"disk:{path}",
+                    severity,
+                    f"Mało miejsca na {path}: zajęte {pct:.1f}% (próg {warn_pct:.0f}%/{crit_pct:.0f}%)",
+                    [f"wolne: {usage.free / 1024**3:.1f} GiB z {usage.total / 1024**3:.1f} GiB"],
+                )
+        if vfs.f_files > 0:
+            ipct = (vfs.f_files - vfs.f_ffree) / vfs.f_files * 100
+            meta[path]["inode_used_percent"] = round(ipct, 1)
+            severity = None
+            if ipct >= inode_crit:
+                severity = "critical"
+            elif ipct >= inode_warn:
+                severity = "warning"
+            if severity:
+                add_finding(
+                    findings,
+                    f"inodes:{path}",
+                    severity,
+                    f"Mało inode'ów na {path}: zajęte {ipct:.1f}%",
+                    [f"wolne: {vfs.f_ffree} z {vfs.f_files}"],
+                )
+    return meta
+
+
+def check_dpkg_audit(cfg: dict, findings: list[dict]) -> None:
+    if not cfg.get("check_dpkg_audit", True):
+        return
+    if not shutil.which("dpkg"):
+        return
+    rc, out, err = run_cmd(["dpkg", "--audit"], timeout=20, env_patch={"LC_ALL": "C"})
+    if rc != 0 or out.strip():
+        lines = [line for line in out.splitlines() if line.strip()]
+        details = lines[:10]
+        if err:
+            details.append(err[:300])
+        add_finding(
+            findings,
+            "dpkg:audit",
+            "critical",
+            "Baza pakietów wymaga naprawy (dpkg --audit)",
+            details,
+        )
+
+
+def check_failed_units(cfg: dict, findings: list[dict]) -> None:
+    if not cfg.get("check_failed_units", True):
+        return
+    if not shutil.which("systemctl"):
+        return
+    rc, out, err = run_cmd(
+        ["systemctl", "--failed", "--no-legend", "--plain", "--no-pager"],
+        timeout=15,
+        env_patch={"LC_ALL": "C"},
+    )
+    units = [line.split()[0] for line in out.splitlines() if line.strip()]
+    if units:
+        add_finding(
+            findings,
+            "systemd:failed",
+            "warning",
+            f"Nieudane jednostki systemd: {len(units)}",
+            units[:10],
+        )
+    elif rc not in (0, 1) and err:
+        add_finding(findings, "check:systemd", "warning", f"Nie można sprawdzić jednostek systemd: {err[:300]}")
+
+
+def check_journal(cfg: dict, findings: list[dict], logger: logging.Logger) -> dict:
+    jcfg = cfg.get("journal", {})
+    meta = {"checked": False, "raw": 0, "filtered": 0, "ignored": 0, "unique": 0}
+    if not jcfg.get("enabled", True) or not shutil.which("journalctl"):
+        return meta
+    hours = int(jcfg.get("since_hours", 24))
+    priority = int(jcfg.get("priority", 3))
+    max_entries = int(jcfg.get("max_entries", 10))
+    max_chars = int(jcfg.get("max_message_chars", 300))
+    patterns = []
+    for pat in jcfg.get("ignore_regex", []):
+        try:
+            patterns.append(re.compile(pat))
+        except re.error as exc:
+            logger.warning("Nieprawidłowy ignore_regex w konfiguracji: %r (%s)", pat, exc)
+    args = [
+        "journalctl", "-p", str(priority), "-S", f"{hours} hours ago", "-b",
+        "--no-pager", "-q", "-o", "cat",
+    ]
+    rc, out, err = run_cmd(args, timeout=25)
+    if rc != 0:
+        add_finding(findings, "check:journal", "warning", f"Nie można odczytać dziennika systemd: {err[:300]}")
+        return meta
+    meta["checked"] = True
+    raw_lines = [line.strip() for line in out.splitlines() if line.strip()]
+    meta["raw"] = len(raw_lines)
+    counts: Counter[str] = Counter()
+    for line in raw_lines:
+        if any(pat.search(line) for pat in patterns):
+            meta["ignored"] += 1
+            continue
+        text = line[:max_chars]
+        counts[text] += 1
+    meta["filtered"] = sum(counts.values())
+    meta["unique"] = len(counts)
+    if counts:
+        entries = [
+            f"[{count}x] {msg}" for msg, count in counts.most_common(max_entries)
+        ]
+        add_finding(
+            findings,
+            "journal:errors",
+            "warning",
+            f"Błędy w dzienniku systemd (priorytet <= {priority}, ostatnie {hours} h): "
+            f"{sum(counts.values())} wystąpień / {len(counts)} unikalnych",
+            entries,
+        )
+    return meta
+
+
+def check_deep_dpkg(cfg: dict, state: dict, force: bool, findings: list[dict], logger: logging.Logger) -> dict:
+    dcfg = cfg.get("deep_check", {})
+    meta = {"enabled": bool(dcfg.get("enabled", True)), "ran": False, "due": False}
+    if not meta["enabled"] or not shutil.which("dpkg"):
+        return meta
+    checks = state.setdefault("checks", {})
+    deep_state = checks.setdefault("deep", {})
+    interval = float(dcfg.get("interval_hours", 24)) * 3600
+    now_ts = time.time()
+    last_attempt = deep_state.get("last_attempt_ts")
+    due = force or last_attempt is None or (now_ts - float(last_attempt)) >= interval
+    meta["due"] = due
+    if not due:
+        meta["last_attempt"] = deep_state.get("last_attempt_iso")
+        meta["last_success"] = deep_state.get("last_success_iso")
+        return meta
+    timeout = int(dcfg.get("timeout_seconds", 90))
+    max_entries = int(dcfg.get("max_entries", 10))
+    patterns = []
+    for pat in dcfg.get("ignore_regex", []):
+        try:
+            patterns.append(re.compile(pat))
+        except re.error as exc:
+            logger.warning("Nieprawidłowy deep_check.ignore_regex: %r (%s)", pat, exc)
+    rc, out, err = run_cmd(["dpkg", "--verify"], timeout=timeout, env_patch={"LC_ALL": "C"})
+    deep_state["last_attempt_ts"] = now_ts
+    deep_state["last_attempt_iso"] = now_iso()
+    meta["ran"] = True
+    meta["returncode"] = rc
+    if rc == 124:
+        add_finding(
+            findings,
+            "dpkg:verify",
+            "warning",
+            f"Głęboka weryfikacja pakietów przekroczyła limit czasu ({timeout}s)",
+            [err[:300]],
+        )
+        return meta
+    if rc == 127:
+        return meta
+    lines = [line for line in out.splitlines() if line.strip()]
+    if patterns:
+        lines = [line for line in lines if not any(pat.search(line) for pat in patterns)]
+    if rc not in (0, 1):
+        add_finding(
+            findings,
+            "dpkg:verify",
+            "warning",
+            f"dpkg --verify zakończył się kodem {rc}",
+            ([err[:300]] if err else []) + lines[:max_entries],
+        )
+        return meta
+    deep_state["last_success_ts"] = now_ts
+    deep_state["last_success_iso"] = now_iso()
+    meta["differences"] = len(lines)
+    if lines:
+        add_finding(
+            findings,
+            "dpkg:verify",
+            "warning",
+            f"dpkg --verify wykrył niezgodności plików pakietów: {len(lines)}",
+            lines[:max_entries],
+        )
+    return meta
+
+
+def update_state_and_notify(
+    state: dict,
+    findings: list[dict],
+    cfg: dict,
+    logger: logging.Logger,
+    stdout_is_tty: bool,
+    quiet: bool,
+) -> tuple[list[dict], list[dict]]:
+    alerts = state.setdefault("alerts", {})
+    now_ts = time.time()
+    now_s = now_iso()
+    cooldown = float(cfg.get("cooldown_hours", 6)) * 3600
+    new_alerts: list[dict] = []
+    resolved: list[dict] = []
+    current_keys = set()
+    for finding in findings:
+        key = finding["key"]
+        current_keys.add(key)
+        entry = alerts.get(key)
+        if entry is None:
+            entry = {
+                "first_seen": now_s,
+                "last_seen": now_s,
+                "count": 0,
+                "first_seen_ts": now_ts,
+                "last_notified_ts": 0,
+                "last_notified_severity": "",
+            }
+            alerts[key] = entry
+        entry["last_seen"] = now_s
+        entry["count"] = int(entry.get("count", 0)) + 1
+        entry["severity"] = finding["severity"]
+        entry["message"] = finding["title"]
+        notify = (
+            entry.get("last_notified_ts", 0) == 0
+            or (now_ts - float(entry["last_notified_ts"])) >= cooldown
+            or entry.get("last_notified_severity") != finding["severity"]
+        )
+        if notify:
+            entry["last_notified_ts"] = now_ts
+            entry["last_notified_iso"] = now_s
+            entry["last_notified_severity"] = finding["severity"]
+            new_alerts.append(finding)
+            logger.warning("ALERT [%s] %s: %s", finding["severity"], key, finding["title"])
+            for detail in finding.get("details", [])[:5]:
+                logger.warning("  %s", detail)
+
+    for key in list(alerts.keys()):
+        if key not in current_keys:
+            removed = alerts.pop(key)
+            resolved.append({"key": key, "previous_message": removed.get("message", "")})
+            logger.info("ROZWIĄZANO %s: %s", key, removed.get("message", ""))
+
+    if not quiet:
+        for finding in new_alerts:
+            print(f"[ALERT][{finding['severity']}] {finding['title']}")
+            for detail in finding.get("details", [])[:5]:
+                print(f"    {detail}")
+        for item in resolved:
+            print(f"[ROZWIĄZANO] {item['key']}: {item['previous_message']}")
+
+    state["last_check"] = now_s
+    state["last_check_ts"] = now_ts
+    return new_alerts, resolved
+
+
+def report_status(report: dict) -> tuple[str, int]:
+    sev = report.get("status", "ok")
+    counts = report.get("counts", {})
+    return sev, int(counts.get("critical", 0)) + int(counts.get("warning", 0))
+
+
+def print_summary(report: dict) -> None:
+    print(f"Kali Guardian {VERSION} | {report.get('timestamp')} | status: {report.get('status', 'ok').upper()}")
+    findings = report.get("findings", [])
+    if not findings:
+        print("Brak problemów.")
+    else:
+        print(f"Znaleziska: {len(findings)} (krytyczne: {report.get('counts', {}).get('critical', 0)}, "
+              f"ostrzeżenia: {report.get('counts', {}).get('warning', 0)})")
+        for finding in findings:
+            print(f"  [{finding['severity']}] {finding['key']}: {finding['title']}")
+            for detail in finding.get("details", []):
+                print(f"      {detail}")
+    print(f"Raport: {report.get('last_report')}  Dziennik: {report.get('log_file')}")
+    deep = report.get("checks", {}).get("deep", {})
+    if deep:
+        if deep.get("ran"):
+            print(f"dpkg --verify: uruchomiono (rc={deep.get('returncode')}, różnice={deep.get('differences', 0)})")
+        else:
+            print(f"dpkg --verify: pominięto (następne wg harmonogramu; ostatnio: {deep.get('last_success') or 'brak'})")
+
+
+def cmd_check(args: argparse.Namespace, cfg: dict, logger: logging.Logger) -> int:
+    state_dir = Path(cfg["state_dir"])
+    log_dir = Path(cfg["log_dir"])
+    state_path = state_dir / "state.json"
+    report_path = state_dir / "last-report.json"
+    lock_path = Path(cfg["lock_file"])
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+
+    lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            logger.info("Poprzednie sprawdzanie nadal trwa - pomijam ten przebieg")
+            return 0
+
+        started = time.monotonic()
+        state = {}
+        if state_path.exists():
+            try:
+                with open(state_path, "r", encoding="utf-8") as fh:
+                    data = json.load(fh)
+                if isinstance(data, dict):
+                    state = data
+            except (OSError, json.JSONDecodeError) as exc:
+                logger.warning("Nie można odczytać state.json (%s) - zaczynam z pustym stanem", exc)
+
+        prev_report: dict = {}
+        if report_path.exists():
+            try:
+                with open(report_path, "r", encoding="utf-8") as fh:
+                    data = json.load(fh)
+                if isinstance(data, dict):
+                    prev_report = data
+            except (OSError, json.JSONDecodeError) as exc:
+                logger.warning("Nie można odczytać poprzedniego raportu (%s) - pomijam", exc)
+
+        findings: list[dict] = []
+        checks: dict = {}
+        check_paths(cfg, findings)
+        checks["disks"] = check_disks(cfg, findings)
+        check_dpkg_audit(cfg, findings)
+        check_failed_units(cfg, findings)
+        checks["journal"] = check_journal(cfg, findings, logger)
+        checks["deep"] = check_deep_dpkg(cfg, state, bool(args.full), findings, logger)
+        if not checks["deep"].get("ran") and not any(f.get("key") == "dpkg:verify" for f in findings):
+            for prev_finding in (prev_report or {}).get("findings", []):
+                if isinstance(prev_finding, dict) and prev_finding.get("key") == "dpkg:verify":
+                    findings.append(dict(prev_finding))
+                    break
+
+        new_alerts, resolved = update_state_and_notify(
+            state, findings, cfg, logger,
+            stdout_is_tty=sys.stdout.isatty(),
+            quiet=bool(args.quiet or args.json),
+        )
+
+        counts = {
+            "critical": sum(1 for f in findings if f["severity"] == "critical"),
+            "warning": sum(1 for f in findings if f["severity"] == "warning"),
+        }
+        if counts["critical"]:
+            status = "critical"
+        elif counts["warning"]:
+            status = "warning"
+        else:
+            status = "ok"
+        duration = round(time.monotonic() - started, 3)
+        timestamp = now_iso()
+        report = {
+            "version": VERSION,
+            "timestamp": timestamp,
+            "timestamp_ts": time.time(),
+            "status": status,
+            "counts": counts,
+            "findings": findings,
+            "new_alerts": [f["key"] for f in new_alerts],
+            "resolved": [r["key"] for r in resolved],
+            "checks": checks,
+            "duration_seconds": duration,
+            "last_report": str(report_path),
+            "log_file": str(log_dir / "guardian.log"),
+        }
+        atomic_write_json(report_path, report)
+        atomic_write_json(state_path, state)
+
+        logger.info(
+            "Sprawdzenie zakończone: status=%s znaleziska=%d (krytyczne=%d, ostrzeżenia=%d), "
+            "nowe=%d, rozwiązane=%d, czas=%.2fs",
+            status, len(findings), counts["critical"], counts["warning"],
+            len(new_alerts), len(resolved), duration,
+        )
+
+        if args.json:
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+        elif not args.quiet and (args.verbose or sys.stdout.isatty()):
+            print_summary(report)
+        return 0
+    finally:
+        with contextlib.suppress(OSError):
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        with contextlib.suppress(OSError):
+            os.close(lock_fd)
+
+
+def cmd_status(args: argparse.Namespace, cfg: dict) -> int:
+    report_path = Path(cfg["state_dir"]) / "last-report.json"
+    if not report_path.exists():
+        print(f"Brak raportu {report_path} - uruchom najpierw: kali-guardian check", file=sys.stderr)
+        return 2
+    try:
+        with open(report_path, "r", encoding="utf-8") as fh:
+            report = json.load(fh)
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"Nie można odczytać raportu: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        print_summary(report)
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="kali-guardian",
+        description="Lekki monitor integralności systemu Kali Linux (pliki systemowe, błędy, dyski, dpkg, journal).",
+    )
+    parser.add_argument("command", nargs="?", default="check", choices=["check", "status"], help="check (domyślne) lub status")
+    parser.add_argument("--config", default=DEFAULT_CONFIG_PATH, help="ścieżka do config.json")
+    parser.add_argument("--json", action="store_true", help="wyświetl wynik w JSON")
+    parser.add_argument("--verbose", "-v", action="store_true", help="zawsze wypisz pełne podsumowanie")
+    parser.add_argument("--quiet", "-q", action="store_true", help="nie wypisuj nic na stdout")
+    parser.add_argument("--full", action="store_true", help="wymuś dpkg --verify teraz")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
+    args = parser.parse_args(argv)
+
+    try:
+        cfg = load_config(args.config)
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        print(f"Błąd konfiguracji {args.config}: {exc}", file=sys.stderr)
+        return 1
+
+    if args.command == "status":
+        return cmd_status(args, cfg)
+
+    try:
+        logger = setup_logging(cfg["log_dir"])
+        Path(cfg["state_dir"]).mkdir(parents=True, exist_ok=True)
+        return cmd_check(args, cfg, logger)
+    except Exception:
+        logging.getLogger("kali-guardian").exception("Nieoczekiwany błąd")
+        print("Kali Guardian: nieoczekiwany błąd (szczegóły w logu)", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

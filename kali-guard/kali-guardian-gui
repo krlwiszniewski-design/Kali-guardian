@@ -1,0 +1,528 @@
+#!/usr/bin/python3
+"""Prosty graficzny interfejs (GTK3) dla Kali Guardian.
+
+Wyświetla ostatni raport /var/lib/kali-guardian/last-report.json i pozwala
+uruchomić sprawdzanie przez pkexec (z autoryzacją polkit). Nie wymaga
+uprawnień roota do samego podglądu.
+"""
+
+import json
+import os
+import subprocess
+import sys
+import threading
+from datetime import datetime
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("Pango", "1.0")
+from gi.repository import Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
+
+REPORT_PATH = "/var/lib/kali-guardian/last-report.json"
+LOG_PATH = "/var/log/kali-guardian/guardian.log"
+GUARDIAN_BIN = "/usr/local/sbin/kali-guardian"
+ICON_PATH = "/usr/share/icons/hicolor/scalable/apps/kali-guardian.svg"
+APP_ID = "org.kali.Guardian.Gui"
+
+CSS = b"""
+.status-pill {
+    padding: 8px 16px;
+    border-radius: 6px;
+    font-weight: bold;
+    font-size: 1.15em;
+}
+.status-ok { background-color: #00b32c; color: #000000; }
+.status-warning { background-color: #ffb000; color: #000000; }
+.status-critical { background-color: #ff3b3b; color: #000000; }
+.status-unknown { background-color: #666666; color: #ffffff; }
+.section-title { font-weight: bold; font-size: 1.05em; }
+.dim { opacity: 0.72; font-size: 0.92em; }
+.mono-bold { font-family: monospace; font-weight: bold; }
+.finding-card {
+    padding: 10px;
+    border-radius: 6px;
+    border: 1px solid rgba(128, 128, 128, 0.35);
+    background-color: rgba(0, 255, 65, 0.04);
+}
+.finding-title { font-weight: bold; }
+.finding-key { font-family: monospace; font-size: 0.88em; opacity: 0.65; }
+.finding-details {
+    font-family: monospace;
+    font-size: 0.88em;
+    opacity: 0.88;
+}
+.sev-warning { color: #ffb000; font-weight: bold; font-size: 0.85em; }
+.sev-critical { color: #ff4d4d; font-weight: bold; font-size: 0.85em; }
+.sev-info { opacity: 0.75; font-weight: bold; font-size: 0.85em; }
+"""
+
+
+def format_timestamp(value) -> str:
+    if not value:
+        return "—"
+    try:
+        dt = datetime.fromisoformat(str(value))
+        return dt.strftime("%d.%m.%Y %H:%M:%S")
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def format_percent(value) -> str:
+    try:
+        return f"{float(value):.1f}%".replace(".", ",")
+    except (TypeError, ValueError):
+        return "—"
+
+
+def clear_container(container: Gtk.Container) -> None:
+    for child in container.get_children():
+        container.remove(child)
+
+
+class GuardianWindow(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="Kali Guardian")
+        self.set_default_size(920, 680)
+        self.set_size_request(640, 460)
+        self.set_border_width(0)
+
+        header = Gtk.HeaderBar()
+        header.set_show_close_button(True)
+        header.set_title("Kali Guardian")
+        header.set_subtitle("Monitor plików systemowych i błędów")
+        self.set_titlebar(header)
+
+        self.report = None
+        self._busy = False
+        self._loaded_once = False
+        self._report_signature = None
+        self._timer_id = 0
+
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        outer.set_border_width(16)
+        self.add(outer)
+
+        # Pasek statusu
+        top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
+        self.status_pill = Gtk.Label(label="BRAK DANYCH")
+        self.status_pill.get_style_context().add_class("status-pill")
+        self.status_pill.set_valign(Gtk.Align.CENTER)
+        top.pack_start(self.status_pill, False, False, 0)
+
+        info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        self.last_check_label = Gtk.Label(label="Ostatnie sprawdzenie: —")
+        self.last_check_label.set_xalign(0.0)
+        self.last_check_label.get_style_context().add_class("dim")
+        info.pack_start(self.last_check_label, False, False, 0)
+        self.counts_label = Gtk.Label(label="Krytyczne: 0   •   Ostrzeżenia: 0")
+        self.counts_label.set_xalign(0.0)
+        info.pack_start(self.counts_label, False, False, 0)
+        top.pack_start(info, True, True, 0)
+        outer.pack_start(top, False, False, 0)
+
+        # Stan systemu: dyski + głęboka weryfikacja
+        self.system_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        outer.pack_start(self.system_box, False, False, 0)
+
+        # Lista problemów
+        self.findings_title = Gtk.Label(label="Wykryte problemy")
+        self.findings_title.set_xalign(0.0)
+        self.findings_title.get_style_context().add_class("section-title")
+        outer.pack_start(self.findings_title, False, False, 0)
+
+        scrolled = Gtk.ScrolledWindow()
+        scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scrolled.set_shadow_type(Gtk.ShadowType.IN)
+        scrolled.set_hexpand(True)
+        scrolled.set_vexpand(True)
+        self.findings_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        self.findings_box.set_border_width(10)
+        scrolled.add(self.findings_box)
+        outer.pack_start(scrolled, True, True, 0)
+
+        # Przyciski akcji
+        actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.btn_refresh = self._make_button("Odśwież", "view-refresh-symbolic",
+                                             "Wczytaj ponownie ostatni raport")
+        self.btn_quick = self._make_button("Sprawdź teraz", "system-run-symbolic",
+                                           "Uruchom szybkie sprawdzanie (przez pkexec)")
+        self.btn_full = self._make_button("Pełna weryfikacja", "emblem-synchronizing-symbolic",
+                                          "Uruchom pełne sprawdzanie z dpkg --verify (może potrwać ok. minuty)")
+        self.btn_log = self._make_button("Otwórz log", "text-x-generic-symbolic",
+                                         "Otwórz /var/log/kali-guardian/guardian.log")
+        self.btn_quick.get_style_context().add_class("suggested-action")
+
+        actions.pack_start(self.btn_refresh, False, False, 0)
+        actions.pack_start(self.btn_quick, False, False, 0)
+        actions.pack_start(self.btn_full, False, False, 0)
+        actions.pack_end(self.btn_log, False, False, 0)
+
+        self.spinner = Gtk.Spinner()
+        self.spinner.set_no_show_all(True)
+        self.spinner.hide()
+        actions.pack_start(self.spinner, False, False, 0)
+        self.action_status = Gtk.Label(label="")
+        self.action_status.set_xalign(0.0)
+        self.action_status.set_ellipsize(Pango.EllipsizeMode.END)
+        self.action_status.get_style_context().add_class("dim")
+        actions.pack_start(self.action_status, True, True, 0)
+        outer.pack_start(actions, False, False, 0)
+
+        self.btn_refresh.connect("clicked", lambda *_: self.refresh(force=True))
+        self.btn_quick.connect("clicked", lambda *_: self._run_check(False))
+        self.btn_full.connect("clicked", lambda *_: self._run_check(True))
+        self.btn_log.connect("clicked", lambda *_: self._open_log())
+        self.connect("destroy", self._on_destroy)
+
+        self.refresh(force=True)
+        self._timer_id = GLib.timeout_add_seconds(15, self._auto_refresh)
+
+    @staticmethod
+    def _make_button(label: str, icon_name: str, tooltip: str) -> Gtk.Button:
+        button = Gtk.Button(label=label)
+        image = Gtk.Image.new_from_icon_name(icon_name, Gtk.IconSize.BUTTON)
+        button.set_image(image)
+        button.set_always_show_image(True)
+        button.set_tooltip_text(tooltip)
+        return button
+
+    def _on_destroy(self, *_args):
+        if self._timer_id:
+            GLib.source_remove(self._timer_id)
+            self._timer_id = 0
+
+    def _auto_refresh(self):
+        self.refresh(force=False)
+        return True
+
+    @staticmethod
+    def _format_duration(value) -> str:
+        try:
+            return f"{float(value):.2f} s".replace(".", ",")
+        except (TypeError, ValueError):
+            return ""
+
+    def _set_status(self, status) -> None:
+        ctx = self.status_pill.get_style_context()
+        for cls in ("status-ok", "status-warning", "status-critical", "status-unknown"):
+            ctx.remove_class(cls)
+        key = str(status or "").lower()
+        mapping = {
+            "ok": ("WSZYSTKO OK", "status-ok"),
+            "warning": ("OSTRZEŻENIA", "status-warning"),
+            "critical": ("KRYTYCZNE", "status-critical"),
+        }
+        text, cls = mapping.get(key, (str(status or "BRAK DANYCH").upper(), "status-unknown"))
+        self.status_pill.set_text(text)
+        ctx.add_class(cls)
+
+    def refresh(self, force: bool = False) -> None:
+        try:
+            st = os.stat(REPORT_PATH)
+            signature = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            signature = None
+        if not force and self._loaded_once and signature == self._report_signature:
+            return
+        self._report_signature = signature
+        self._loaded_once = True
+
+        report = None
+        error_text = None
+        if signature is not None:
+            try:
+                with open(REPORT_PATH, "r", encoding="utf-8") as fh:
+                    data = json.load(fh)
+                if isinstance(data, dict):
+                    report = data
+                else:
+                    error_text = "Nieprawidłowy format raportu."
+            except (OSError, json.JSONDecodeError) as exc:
+                error_text = f"Nie można odczytać raportu: {exc}"
+        else:
+            error_text = "Brak raportu. Uruchom sprawdzanie, aby go utworzyć."
+
+        self.report = report
+        self._render(report, error_text)
+
+    def _render(self, report: dict | None, error_text: str | None) -> None:
+        clear_container(self.system_box)
+        clear_container(self.findings_box)
+
+        if report is None:
+            self._set_status("brak danych")
+            self.last_check_label.set_text("Ostatnie sprawdzenie: —")
+            self.counts_label.set_text("Krytyczne: 0   •   Ostrzeżenia: 0")
+            self.findings_title.set_text("Wykryte problemy")
+            self._add_message_row("dialog-information-symbolic",
+                                  error_text or "Brak danych raportu.", dim=True)
+            self.system_box.show_all()
+            self.findings_box.show_all()
+            return
+
+        status = report.get("status", "")
+        self._set_status(status)
+        counts = report.get("counts") if isinstance(report.get("counts"), dict) else {}
+        critical = int(counts.get("critical", 0) or 0)
+        warning = int(counts.get("warning", 0) or 0)
+        self.counts_label.set_text(f"Krytyczne: {critical}   •   Ostrzeżenia: {warning}")
+
+        duration = self._format_duration(report.get("duration_seconds"))
+        checked = format_timestamp(report.get("timestamp"))
+        suffix = f"  ({duration})" if duration else ""
+        self.last_check_label.set_text(f"Ostatnie sprawdzenie: {checked}{suffix}")
+
+        checks = report.get("checks") if isinstance(report.get("checks"), dict) else {}
+
+        # Dyski
+        heading = Gtk.Label(label="Stan systemu")
+        heading.set_xalign(0.0)
+        heading.get_style_context().add_class("section-title")
+        self.system_box.pack_start(heading, False, False, 0)
+        disks = checks.get("disks") if isinstance(checks.get("disks"), dict) else {}
+        disk_count = 0
+        for path in sorted(disks):
+            info = disks[path]
+            if not isinstance(info, dict):
+                continue
+            disk_count += 1
+            used = info.get("used_percent")
+            inode = info.get("inode_used_percent")
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            path_label = Gtk.Label(label=str(path))
+            path_label.set_xalign(0.0)
+            path_label.set_width_chars(6)
+            path_label.get_style_context().add_class("mono-bold")
+            row.pack_start(path_label, False, False, 0)
+            bar = Gtk.ProgressBar()
+            bar.set_hexpand(True)
+            bar.set_valign(Gtk.Align.CENTER)
+            bar.set_show_text(False)
+            try:
+                bar.set_fraction(max(0.0, min(1.0, float(used) / 100.0)))
+            except (TypeError, ValueError):
+                bar.set_fraction(0.0)
+            row.pack_start(bar, True, True, 0)
+            text = f"zajęte: {format_percent(used)}"
+            if inode is not None:
+                text += f"  •  inody: {format_percent(inode)}"
+            pct_label = Gtk.Label(label=text)
+            pct_label.set_xalign(1.0)
+            pct_label.set_width_chars(28)
+            pct_label.get_style_context().add_class("dim")
+            row.pack_end(pct_label, False, False, 0)
+            self.system_box.pack_start(row, False, False, 0)
+        if disk_count == 0:
+            empty = Gtk.Label(label="Brak danych o dyskach.", xalign=0.0)
+            empty.get_style_context().add_class("dim")
+            self.system_box.pack_start(empty, False, False, 0)
+
+        deep = checks.get("deep") if isinstance(checks.get("deep"), dict) else {}
+        deep_info = ""
+        if deep.get("last_success"):
+            deep_info = f"Głęboka weryfikacja dpkg: ostatnio {format_timestamp(deep.get('last_success'))}"
+            if deep.get("ran") and deep.get("differences") is not None:
+                deep_info += f" (niezgodności: {deep.get('differences')})"
+        elif deep.get("enabled"):
+            deep_info = "Głęboka weryfikacja dpkg: jeszcze nie wykonano"
+        if deep_info:
+            deep_label = Gtk.Label(label=deep_info, xalign=0.0)
+            deep_label.set_line_wrap(True)
+            deep_label.get_style_context().add_class("dim")
+            self.system_box.pack_start(deep_label, False, False, 0)
+
+        # Lista wykrytych problemów
+        findings = report.get("findings") if isinstance(report.get("findings"), list) else []
+        self.findings_title.set_text(f"Wykryte problemy ({len(findings)})")
+        if not findings:
+            self._add_message_row("emblem-ok-symbolic", "Brak wykrytych problemów.", dim=False)
+        else:
+            for finding in findings:
+                if isinstance(finding, dict):
+                    self._add_finding_card(finding)
+
+        self.system_box.show_all()
+        self.findings_box.show_all()
+
+    def _add_message_row(self, icon_name: str, text: str, dim: bool) -> None:
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        image = Gtk.Image.new_from_icon_name(icon_name, Gtk.IconSize.LARGE_TOOLBAR)
+        row.pack_start(image, False, False, 0)
+        label = Gtk.Label(label=text, xalign=0.0)
+        label.set_line_wrap(True)
+        label.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        if dim:
+            label.get_style_context().add_class("dim")
+        row.pack_start(label, True, True, 0)
+        self.findings_box.pack_start(row, False, False, 0)
+
+    def _add_finding_card(self, finding: dict) -> None:
+        severity = str(finding.get("severity", "info")).lower()
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        card.get_style_context().add_class("finding-card")
+
+        header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        icon_map = {
+            "critical": "dialog-error-symbolic",
+            "warning": "dialog-warning-symbolic",
+        }
+        image = Gtk.Image.new_from_icon_name(icon_map.get(severity, "dialog-information-symbolic"),
+                                             Gtk.IconSize.LARGE_TOOLBAR)
+        header.pack_start(image, False, False, 0)
+
+        title = Gtk.Label(label=str(finding.get("title", "(bez tytułu)")))
+        title.set_xalign(0.0)
+        title.set_hexpand(True)
+        title.set_line_wrap(True)
+        title.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        title.get_style_context().add_class("finding-title")
+        header.pack_start(title, True, True, 0)
+
+        badge_text = {"critical": "KRYTYCZNY", "warning": "OSTRZEŻENIE"}.get(severity, severity.upper())
+        badge = Gtk.Label(label=badge_text)
+        badge.set_valign(Gtk.Align.START)
+        badge.get_style_context().add_class(f"sev-{severity if severity in ('warning', 'critical') else 'info'}")
+        header.pack_end(badge, False, False, 0)
+        card.pack_start(header, False, False, 0)
+
+        key = finding.get("key")
+        if key:
+            key_label = Gtk.Label(label=str(key), xalign=0.0)
+            key_label.get_style_context().add_class("finding-key")
+            card.pack_start(key_label, False, False, 0)
+
+        details = finding.get("details")
+        if isinstance(details, (list, tuple)) and details:
+            text = "\n".join(str(item) for item in details)
+            details_label = Gtk.Label(label=text, xalign=0.0)
+            details_label.set_selectable(True)
+            details_label.set_line_wrap(True)
+            details_label.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+            details_label.set_hexpand(True)
+            details_label.get_style_context().add_class("finding-details")
+            card.pack_start(details_label, False, False, 0)
+
+        self.findings_box.pack_start(card, False, False, 0)
+
+    def _set_busy(self, busy: bool, message: str = "") -> None:
+        self._busy = busy
+        for button in (self.btn_refresh, self.btn_quick, self.btn_full, self.btn_log):
+            button.set_sensitive(not busy)
+        if busy:
+            self.action_status.set_text(message)
+            self.spinner.show()
+            self.spinner.start()
+        else:
+            self.spinner.stop()
+            self.spinner.hide()
+
+    def _run_check(self, full: bool) -> None:
+        if self._busy:
+            return
+        label = "Pełna weryfikacja" if full else "Szybkie sprawdzanie"
+        self._set_busy(True, f"{label}: oczekiwanie na autoryzację...")
+
+        args = [GUARDIAN_BIN, "check"]
+        if full:
+            args.append("--full")
+        cmd = ["pkexec", *args]
+        timeout = 240 if full else 120
+
+        def worker():
+            try:
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+                rc = proc.returncode
+                err = (proc.stderr or "").strip()
+            except subprocess.TimeoutExpired:
+                rc = 124
+                err = f"Przekroczono limit czasu ({timeout} s)."
+            except OSError as exc:
+                rc = 127
+                err = str(exc)
+            GLib.idle_add(self._on_check_done, rc, err, full)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_check_done(self, rc: int, stderr: str, full: bool):
+        self._set_busy(False)
+        label = "Pełna weryfikacja" if full else "Sprawdzanie"
+        if rc == 0:
+            self.action_status.set_text(f"{label}: zakończono.")
+            self.refresh(force=True)
+            return False
+        if rc == 126:
+            self.action_status.set_text("Anulowano autoryzację.")
+        elif rc == 127:
+            self.action_status.set_text("Brak autoryzacji lub nie znaleziono programu.")
+        else:
+            self.action_status.set_text(f"{label}: błąd (kod {rc}).")
+        self._show_error("Nie udało się uruchomić sprawdzania",
+                         stderr or f"Kod powrotu: {rc}")
+        return False
+
+    def _open_log(self) -> None:
+        if not os.path.exists(LOG_PATH):
+            self._show_error("Brak pliku logu", f"Nie znaleziono pliku:\n{LOG_PATH}")
+            return
+        try:
+            subprocess.Popen(["xdg-open", LOG_PATH],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError as exc:
+            self._show_error("Nie można otworzyć logu", str(exc))
+
+    def _show_error(self, title: str, detail: str) -> None:
+        dialog = Gtk.MessageDialog(
+            transient_for=self,
+            modal=True,
+            message_type=Gtk.MessageType.ERROR,
+            buttons=Gtk.ButtonsType.OK,
+            text=title,
+        )
+        if detail:
+            dialog.format_secondary_text(str(detail)[:1200])
+        dialog.connect("response", lambda dlg, _resp: dlg.destroy())
+        dialog.show()
+
+
+class GuardianApp(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.NON_UNIQUE)
+        self.window = None
+
+    def do_activate(self):
+        if self.window is None:
+            try:
+                provider = Gtk.CssProvider()
+                provider.load_from_data(CSS)
+                screen = Gdk.Screen.get_default()
+                if screen is not None:
+                    Gtk.StyleContext.add_provider_for_screen(
+                        screen, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+                    )
+            except Exception as exc:  # styl nie może blokować działania okna
+                print(f"kali-guardian-gui: nie udało się wczytać stylów: {exc}", file=sys.stderr)
+            Gtk.Window.set_default_icon_name("kali-guardian")
+            if os.path.exists(ICON_PATH):
+                try:
+                    Gtk.Window.set_default_icon_from_file(ICON_PATH)
+                except Exception:
+                    pass
+            self.window = GuardianWindow()
+            self.add_window(self.window)
+            self.window.connect("destroy", self._on_window_destroy)
+        self.window.show_all()
+        self.window.present()
+
+    def _on_window_destroy(self, *_args):
+        self.window = None
+
+
+def main() -> int:
+    app = GuardianApp()
+    return app.run(sys.argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

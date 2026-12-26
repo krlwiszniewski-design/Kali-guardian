@@ -1,0 +1,12 @@
+[Unit]
+Description=Kali Guardian - monitor brakujacych plikow systemowych i bledow
+Documentation=file:/usr/local/sbin/kali-guardian
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/kali-guardian check
+TimeoutStartSec=180
+Nice=19
+IOSchedulingClass=idle
+CPUWeight=1
+IOWeight=1

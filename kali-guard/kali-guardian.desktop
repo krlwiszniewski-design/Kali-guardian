@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Kali Guardian
+Comment=Monitor plików systemowych i błędów Kali Linux
+Comment[pl]=Monitor plików systemowych i błędów Kali Linux
+Exec=/usr/local/bin/kali-guardian-gui
+Icon=kali-guardian
+Terminal=false
+Categories=System;Monitor;
+Keywords=monitor;system;security;guardian;kali;bezpieczeństwo;
+StartupNotify=true
+StartupWMClass=kali-guardian-gui
